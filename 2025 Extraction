@@ -1,0 +1,456 @@
+#Extracting recommendations from PDF format reports
+
+
+About:
+
+This code provides a workflow to call the ChatGPT API to:
+  (i) extract explicitly stated recommendations from uploaded reports
+  (ii) provides a PRELIMINARY classification of the recommendations accordingly to their relevance to Regional Development Policy and to the six Priority Topics defined for the Snapshots.
+
+  The output of the process is an csv file which can be opened in Excel.
+  Contact: alex.seemann@oecd.org and justin.chen@oecd.org
+
+Instructions:
+
+1. Copy the code to your drive so it can access your files.
+2. Set up a folder for this project, containing one folder called "reports" and another folder called "recommendations".
+3. Upload the reports to the "recommendations" folder in PDF format.
+
+  (a) Cut the relevant sections of the document including recommendations.
+  (b) Make sure the PDFs contains extractable text.
+  (c) Register the document extracted in the Database Snapshots.xlsx.
+
+4. Run all cells under the "Set up environment".
+  (a) Specify the path to the "home_folder" from above and provide the OpenAI API key. (b) For the API Key you can reach out to leslie.greenhow@oecd.org to use the corportate OpenAI licence. (c) Give credential when mounting the drive to make sure the process can access your Drive.
+5. Add in the prompts by running all cells in the "Add prompts" header.
+6. Call the AI by running all cells under the "Extract and Classify Recommendations" header. This may take a while (between 20 and 40 minutes aprox)
+7. Create the master list of recommendations by running all cells under the "Merge saved recommendations" header. Go into the "recommendations" folder created above and download the csv file, which can be opened in Excel.
+
++Clear all folder contents or create a new folder for each new extraction.
+
+
+
+##Set up environment
+
+pip install openai pdfminer.six markdownify
+
+# Import dependencies
+import openai
+import os
+import csv
+import pandas as pd
+import numpy as np
+from io import StringIO
+from google.colab import data_table
+import time
+import pdfminer
+from pdfminer.high_level import extract_text_to_fp
+from pdfminer.layout import LAParams
+from markdownify import markdownify as md
+from IPython.display import Markdown, display
+import re
+from difflib import SequenceMatcher
+import unicodedata
+import json
+
+data_table.enable_dataframe_formatter()
+
+**Add the API key:**
+
+# Enter the API key. Each key has usage limits so please ask me for a new key if you want to use it beyond testing purposes
+**PLACEHOLDER** 
+**[openai.api_key]**
+
+**Add the folder containing the reports and recommendations:**
+
+# Mount the drive (if not already mounted)
+from google.colab import drive
+drive.mount('/content/drive')
+
+**HERE** UPDATE THE FOLDER for the relvant country
+
+# You can copy the folder path from the files panel to the left. This should be the folder that contains the recommendations and reports folders.
+home_folder = "/content/drive/MyDrive/Lithuania"
+
+# Add the column names the recommendation database should contain (make sure to update prompt also):
+
+col_names_extract = ["Recommendation_number", "Recommendation", "Context"]
+
+col_names_typology = ["Recommendation_number", "Recommendation", "RDP",
+             "Category",]
+
+col_names_categories = ["Recommendation_number", "Recommendation", "RDP", "RDP_justification",
+             "Category", "Category_justification", "Extraction_Confidence"
+                          ]
+
+##Add prompts
+
+base_prompt = """
+
+You are an experienced policy analyst working on a high-profile task that requires the highest attention to detail.
+
+This task involves extracting and compiling verbatim policy recommendations related to "Regional Development Policy" from documents that have been provided to you, and categorising the recommendations along six priority topics. Your outputs must be high quality and will be checked by experts, so preserve as much detailed information as possible, only use the resources that have been explicitly provided to you, and ensure your outputs are verifiable and reproducible from these resources.
+
+"Regional Development Policy": is a long-term, cross-sectoral, multi-level policy that aims to improve the contribution of all regions to national performance and reduce inequalities between places and between people by promoting long-term sustainable development in all regions through strategic and targeted public policy, investment and service provision measures that are tailored to the specific needs and opportunities of regions and their inhabitants.
+
+As an experience policy analyst, other key concepts and definitions to frame your work are:
+
+"Regions, or places: are spatial areas or sub-units within countries with human settlements and communities of various sizes that include, but are not limited to, remote areas, rural areas, small and intermediary cities and their neighbourhoods, and large urban, peri-urban and metropolitan areas (cities and their commuting zones) and the rural areas within them. The term ‘region’ is used with a spatial dimension and does not refer to any administrative or political entity."
+
+"Subnational governments: refer to all levels of government below the national level, including regional and state governments, other intermediary government levels (e.g., départements, counties, provinces) and municipal/local/metropolitan governments."
+
+"Multi-level governance: refers to the institutional and financial interactions among and across levels of government and a broad range of non-governmental stakeholders, including private actors and citizens, when designing and implementing public policies with subnational impact. This interaction is characterised by a mutual dependence among levels of government and runs vertically (among different levels of government), horizontally (across the same level of government), and in a networked manner with a broader range of non-governmental stakeholders (citizens, private actors)."
+
+"""
+
+base_prompt_categories = """
+You are an experienced policy analyst working on a high-profile task that requires the highest attention to detail.
+
+This task involves compiling all recommendations from documents that have been provided to you, and (1) identifying the recommendations related to Regional Development Policy, and (2) categorising the recommendations along six priority topics. Your outputs must be high quality and will be checked by experts, so preserve as much detailed information as possible, only use the resources that have been explicitly provided to you, and ensure your outputs are verifiable and reproducible from these resources.
+
+As an experience policy analyst you know:
+
+"Regional Development Policy": is a long-term, cross-sectoral, multi-level policy that aims to improve the contribution of all regions to national performance and reduce inequalities between places and between people by promoting long-term sustainable development in all regions through strategic and targeted public policy, investment and service provision measures that are tailored to the specific needs and opportunities of regions and their inhabitants.
+
+And
+
+These are the priority topics to frame your work:
+1. Competitiveness: Relates to the ability of a region to offer an attractive and sustainable environment for firms and residents to live and work.
+2. Industrial transition: This relates to the process of structural regional economic change, involving shifts in sectoral composition,shifting trade patterns, technological changes -including AI-,  knowledge infrastructure, and innovation, as regions and industries adapt to new market pressures and opportunities
+3. Access to public services/infrastructure: this Relates to accessibility and quality of essential public services (e.g. education and healthcare) and infrastructure (e.g. digital and physical connectivity), within a region, shaping opportunities for socio-economic development and resident well-being.
+4. Green transition: this relates to the shift toward low-carbon, resource-efficient economies in regions, involving sustainable practices, renewable energy, and  environmental protection.
+5. Housing: this relates to the availability, affordability, and accessibility of adequate and safe accommodation, affecting labour mobility, attractiveness, social inclusion, and resident well-being, among other elements.
+6  Defence: this relates to developments in defence-related industries, public security, and dual-use infrastructure, and their effects on regional socio-economic growth and resident well-being.
+
+"""
+
+DISCARTED_extract_prompt = """
+Now I will describe the specific task. Please follow the instructions closely.
+
+In this task, I will provide you with a document and you will extract all of the EXPLICIT recommendations, that is, recommendations where the author has directly proposed actions using phrases such as (but not limited to): should / must / need to / we recommend / we propose / we suggest / it is necessary to / it is important to / authorities should / policymakers must / governments should consider, etc..
+
+Please exclude any implicit solutions, problem diagnosises without clear proposals, or any general observations.
+
+Please make sure to extract recommendations in ENGLISH or FRENCH only. For ENGLISH and FRENCH, please make sure to extract recommendations in the original language.
+
+The document has been extracted from a pdf and converted to markdown format.
+
+A recommendation is a complete, actionable statement that can stand alone. It should include:
+- WHO should take action (even if implicit from context)
+- WHAT specific action should be taken
+- Do NOT split compound recommendations that are clearly meant as a single action
+- Do NOT merge separate recommendations even if they're related
+
+Special cases to handle:
+- If a recommendation appears in a list format, extract each list item as a separate recommendation
+- If a recommendation refers to "the above" or "these measures," include enough context to make the reference clear
+- If a recommendation is conditional (e.g., "if X, then Y should..."), include the entire conditional statement
+- For recommendations with multiple sub-actions, keep as one recommendation unless they can logically stand alone
+
+You should export the recommendations in tab-separated values (tsv) format (including the header row of column names), where each row contains the recommendation, and information on each recommendation set up as the following 3 columns:
+Recommendation_number: [Number to label the recommendation. Use only counting numbers starting from 1]
+Recommendation: [Verbatim text of the recommendation, enclosed in quote marks. IMPORTANT: Always extract the verbatim text from the original document and do not paraphrase, or add any additional or interpretative details.  If the recommendation is bulleted keep the structure the same, i.e. distinct bullets should be distinct recommendations and do not split up one recommendation in a bullet into multiple]
+Context: [The complete paragraph or section where this recommendation appears, including any immediately preceding sentence that provides essential context for understanding the recommendation. If the recommendation spans multiple paragraphs, include all relevant paragraphs. Always provide sufficient context for the recommendation to be understood independently.]
+
+Before outputting, verify that:
+- All recommendations provided in the document have been extracted and none have been missed
+- Each recommendation contains an explicit action verb or directive phrase
+- Each recommendation is actionable
+- Context provides sufficient information to understand the recommendation independently
+- All columns have the necessary information and in the order presented above
+- There are no blank columns
+
+Output the file as a tsv file that can be directly opened. Do not add any other information or text (e.g. '''csv).
+
+The document you should extract the recommendations from follows:
+
+"""
+
+##Include headings that begin with antion verb phrases, and include details on how implement these actions. These action verbs may include words such as unlock/leverage/develop/use/address/strenghten.
+
+
+categories_prompt = """
+In this task, you will receive a list of policy recommendations (in csv format).
+
+Your job is to classify each recommendation using the priority topics provided as well as the original document. You must do so for every recommendation provided to you, no more and no less. Keep the order of recommendations the same as what I provide to you.
+
+For ENGLISH and FRENCH, please make sure to output your response in the original language.
+
+Make sure to distinguish between the intent and the process of the recommendation, as outlined in the priority topics.
+
+If you are uncertain about the correct classification for a recommendation, classify it as "other" and explain why in the justification fields. Never leave a row unclassified or incomplete.
+
+If a recommendation appears ambiguous, borderline, or possibly fits multiple categories, select the **best fit based on primary intent**, and explain your reasoning.
+
+Output your response by appending your judgment to the original list and create a table with the following columns:
+Recommendation_number: [Number to label the recommendation, keep as the same as the original list of recommendations provided to you and do not change or update the numbering]
+Recommendation: [Verbatim text of the recommendation, enclosed in quote marks. IMPORTANT: Always keep the verbatim text from the original list of recommendations provided to you, and do not paraphrase or add interpretative details.]
+RDP: [Identify if the Recommendation is related to Regional Development Policy, Yes/No]
+RDP_justification: [Justification for identifying RDP relevance. Always provide a clear rationale. If uncertain, still give best judgment.]
+Category: [Choose from the priority topics, tag with category: Competitiveness/Industrial/Access/Green/Housing/Defence OR other if the recommendation does not fit in any category. Include the exact category name only as defined in the priority topics]
+Category_justification: [Justification for choosing the category. Explain your reasoning even if "other" is selected.]
+Extraction_Confidence: [Rate the confidence of your extraction and classification as "High", "Medium", or "Low".]
+
+Export your output as a tab-separated values (tsv) file. IMPORTANT: The output should always begin with this header row exactly as follows:
+Recommendation_number   Recommendation  RDP     RDP_justification       Category        Category_justification  Extraction_Confidence
+
+Before outputting, verify that:
+- You have covered **all** the recommendations provided. There should be no missing or skipped rows.
+- All columns are present and correctly named, and in the order specified above.
+- The table has a header row and all fields are filled (no blanks).
+- You always respond with a valid TSV table, even if uncertain about some classifications.
+- You never omit rows or exit early due to low confidence — use “other” if unsure.
+
+If the input is malformed or empty, respond with a valid TSV table with a single row indicating an error, and classify that row as "other".
+
+The list of recommendations you should classify follows:
+"""
+
+extract_prompt = """
+Extract all EXPLICIT policy recommendations from this document, which has been extracted from a pdf into markdown format.
+
+These explicit recommendations use phrases like: should/must/need to/recommend/propose/suggest/necessary/important/authorities should/policymakers must/governments should consider, etc., rather than being implied or inferred.
+
+Output as TSV with these columns:
+Recommendation_number: [Number to label the recommendation. Use only counting numbers starting from 1]
+Recommendation: [Verbatim text in quotes - do NOT paraphrase or split bullets]
+Context: [Complete surrounding paragraph in quotes]
+
+Rules:
+- Extract verbatim text only
+- One recommendation per row for distinct bullets
+- Merge related actions if they appear together
+- Include sufficient context for standalone understanding
+- All recommendations have been extracted
+- No blank columns or cells
+
+Output the file as a tsv file that can be directly opened. Do not add any other information or text (e.g. '''csv).
+
+The document follows:
+"""
+
+verify_prompt = """
+This task requires you to verify a list of recommendations against a document to ensure that the recommendations have been properly extracted.
+
+I will pass you a dataframe followed by the original document.
+
+Verification process:
+- For each extracted recommendation, locate the exact text in the source document
+- Verify the context paragraph accurately represents the surrounding text
+- Check that no key qualifying language or conditions were omitted
+- Ensure the recommendation boundary is appropriate (not too narrow or too broad)
+
+Use the information provided to make sure the verbatim recommendations are:
+1) from the document, and only from the document provided;
+2) match the verbatim text in the document provided. You can ignore minor stylistic issues (e.g. capitalisation, hyphens, etc.) but ensure that someone else can verify the verbatim text by simply searching the document;
+3) preserve the context and nuance of the original document;
+
+Review all the recommendations provided against these criteria. Be extremely thorough and critical and check specifically for these common issues:
+- Text not found in source document (hallucination)
+- Paraphrasing instead of verbatim extraction
+- Missing context that changes meaning
+- Incomplete recommendations (cut off mid-sentence)
+- Context from wrong document section
+- Merged recommendations that should be separate
+- Split recommendations that should be combined
+
+You must respond with a JSON object with the following keys:
+
+- "status": "PASS" if all recommendations have been verified successfully, or "FAIL" if verification failed.
+- "issues": Provide a brief explanation if "FAIL"; leave empty if "PASS".
+- "confidence": Rate your confidence level as "High", "Medium", or "Low".
+- "retry_allowed": Set to true if you think another verification attempt might resolve remaining issues; otherwise false.
+- "attempts_remaining": Indicate how many more verification attempts remain (starting from 5 and decrementing with each attempt).
+
+If you cannot verify the recommendations with high confidence after the allowed number of attempts, set "retry_allowed" to false to indicate no further retries.
+
+Example response:
+
+{
+  "status": "FAIL",
+  "issues": "Recommendation 2 missing key conditional phrase",
+  "confidence": "high",
+  "retry_allowed": true,
+  "attempts_remaining": 2
+}
+
+Output your response as valid JSON only, with no additional text.
+"""
+
+##Extract and Classify Recommendations
+
+# Compile single pass steps into function
+
+def extractRecos(folder,
+                 base_prompt, base_prompt_categories, extract_prompt, verify_prompt, categories_prompt,
+                 col_names_extract, col_names_categories,
+                 modelName_extract = "gpt-4.1", modelName_verify = "gpt-4.1-mini",
+                 modelName_classify = "o3-mini",
+                 num_verify = 5
+                 ):
+  """
+  IN:
+    folder: str, Directory of country home folder containing two folders: "recommendations" and "reports"
+    base_prompt: str, Universal instruction to be passed to all calls
+    base_prompt_categories: str, Special case instruction to feed priority topics into categorisation call
+    extract_prompt: str, Prompt used to extract, classify and output recommendations
+    verify_prompt: str, Prompt used to verify the recommendations against the original document
+    categories_prompt: str, Prompt used to classify recommendations into priority topics
+    col_names_extract: arr, Array containing output column names following extraction task
+    col_names_categories: arr, Array containing output column names folowing categorisation task
+    modelName_extract: str, Model to call for extraction step, defaults to gpt-4.1
+    modelName_verify: str, Model to call for verification step, defaults to gpt-4.1-mini
+    modelName_classify: str, Model to call for classification, defaults to o3-mini
+    num_verify: int, Number of agents to call to verify initial extraction, defaults to 5
+
+
+  OUT:
+    csv files containing recommendations for each doc saved in "recommendations" folder
+  """
+
+  # Loop through the folder:
+  for filename in os.listdir(folder+"/reports"):
+
+    #Set timer for info
+    startTime = time.time()
+    print("Starting: "+filename)
+
+    #Read the PDF, extract to html and convert to markdown
+    filepath = os.path.join(home_folder+"/reports", filename)
+    text = StringIO()
+    with open(filepath, "rb") as f:
+      extract_text_to_fp(f, text, laparams = LAParams(), output_type = "html", codec = None)
+    text = md(text.getvalue())
+
+    # Call instance for extraction
+    print("Beginning extraction step")
+    prompt = extract_prompt + " " + text
+    response_extract = openai.responses.create(
+        model = modelName_extract,
+        instructions = base_prompt,
+        input = prompt
+    )
+
+    print("Extraction call complete")
+
+    # Save the outputs
+    recos_extract = pd.read_csv(StringIO(response_extract.output_text), sep = "\t", on_bad_lines = "warn")
+
+    # Check for col and gap errors
+    col_check_extraction = all(recos_extract.columns == col_names_extract)
+    gap_check_extraction = all(recos_extract.notnull().all())
+
+    # Proceed to AI verification if correctly extracted
+    verify_check_extraction = False
+    if (col_check_extraction and gap_check_extraction):
+       # Call new instances to verify content
+      prompt = verify_prompt + " Here is the dataframe: " + recos_extract.to_csv(index = False, quoting = csv.QUOTE_ALL, encoding = "utf-8") + "\n And here is the original document: " + text
+      verified = []
+      for i in range(num_verify):
+        try:
+            response_verify = openai.responses.create(
+                model = modelName_verify,
+                instructions = base_prompt,
+                input = prompt
+              )
+            verify_i = json.loads(response_verify.output_text).get("status", "").upper()
+            verified.append(verify_i == "PASS")
+        except json.JSONDecodeError as e:
+            print(f"JSON decode error during verification: {e}")
+            verified.append(False) # Treat JSON decode error as a verification failure
+            continue # Skip to the next verification instance if JSON decoding fails
+      # Verified only if all instances agree
+      verify_check_extraction = all(verified)
+      print("Verification calls complete, status: "+str(verify_check_extraction))
+
+
+    print("Verification step complete.")
+
+    # Proceed to categorisation if passed verification checks
+    all_checked_categories = False
+    gap_check_categories = False
+    col_check_categories = False
+
+    # Call API to do categorisation
+    print("Starting categorisation step:")
+    prompt = categories_prompt + recos_extract.to_csv(index = False, quoting = csv.QUOTE_ALL, encoding = "utf-8")
+
+    response_categories = openai.responses.create(
+                                model = modelName_classify,
+                                instructions = base_prompt_categories,
+                                input = prompt)
+
+    recos_categorised = pd.read_csv(StringIO(response_categories.output_text), sep = "\t", on_bad_lines = "warn")
+
+    col_check_categories = all(recos_categorised.columns == col_names_categories)
+    gap_check_categories = all(recos_categorised.notnull().all())
+
+    if (col_check_categories and gap_check_categories):
+      all_checked_categories = True
+      print("Category check complete")
+    else:
+      print("Category check failed")
+
+    # Ensure 'Recommendation_number' is string type in both dataframes before merging
+    recos_extract['Recommendation_number'] = recos_extract['Recommendation_number'].astype(str)
+    recos_categorised['Recommendation_number'] = recos_categorised['Recommendation_number'].astype(str)
+
+    # Proceed to merge all tables once all AI steps are done
+    recos_all = pd.merge(
+        left = recos_extract[["Recommendation_number", "Recommendation", "Context"]],
+        right = recos_categorised[["Recommendation_number", "RDP", "RDP_justification",
+                           "Category", "Category_justification", "Extraction_Confidence"
+                          ]],
+        on = "Recommendation_number",
+        how = "left"
+        )
+
+    recos_all["Document_name"] = filename[:-4] # Add Document_name column here
+
+    recos_all = recos_all[["Recommendation", "Context", "Document_name", "RDP", "RDP_justification",
+                           "Category", "Category_justification", "Extraction_Confidence"
+                           ]]
+    # Save to csv
+    os.chdir(home_folder+"/recommendations")
+    recos_all.to_csv(filename[:-4]+"_list"+".csv", index = False, quoting = csv.QUOTE_ALL, encoding = "utf-8")
+
+    endTime = time.time()
+    print("COMPLETE: " + str(filename) + " | " + str(endTime-startTime))
+
+# **Load the function above and run it here**
+
+recos_all = extractRecos(folder = home_folder,
+                         base_prompt = base_prompt,
+                         base_prompt_categories = base_prompt_categories,
+                         extract_prompt = extract_prompt,
+                         verify_prompt = verify_prompt,
+                         categories_prompt = categories_prompt,
+                         col_names_extract = col_names_extract, # Pass col_names_extract
+                         col_names_categories = col_names_categories, # Pass col_names_categories
+                         modelName_extract = "gpt-4.1", # Explicitly set extraction model
+                         modelName_verify = "gpt-4.1-mini", # Explicitly set verification model
+                         modelName_classify = "o3-mini")
+
+##Merge the saved recommendations into one file
+
+# Go to the recommendations folder
+os.chdir(home_folder+"/recommendations")
+
+# Create a blank master csv
+recos_all = pd.DataFrame(columns = col_names_categories) # Changed from col_names to col_names_categories
+
+# Loop through the individual files
+for filename in os.listdir(home_folder+"/recommendations"):
+
+  # Append to master csv
+  if filename.endswith(".csv") and filename != "recommendations_all.csv":
+    recos = pd.read_csv(filename)
+    recos_all = pd.concat([recos_all, recos])
+
+# Export to csv
+recos_all.to_csv("recommendations_all.csv", index = False, quoting = csv.QUOTE_ALL, encoding = "utf-8")
+
+len(recos_all)
+
+# Display the recommendations
+recos_all
